@@ -41,18 +41,18 @@ blocks_storage:
   tsdb:
     dir: /data/mimir-tsdb-ingester
     ship_interval: 1m
-    block_ranges_period: [ 2h ]
+    block_ranges_period: [2h]
     retention_period: 3h
 
   bucket_store:
     sync_dir: /data/mimir-tsdb-querier
 
   s3:
-    endpoint:          minio:9000
-    bucket_name:       mimir-tsdb
-    access_key_id:     mimir
+    endpoint: minio:9000
+    bucket_name: mimir-tsdb
+    access_key_id: mimir
     secret_access_key: supersecret
-    insecure:          true
+    insecure: true
 
 ruler:
   poll_interval: 2s
@@ -65,9 +65,9 @@ ruler:
 ruler_storage:
   backend: s3
   s3:
-    bucket_name:       mimir-rules
-    endpoint:          minio:9000
-    access_key_id:     mimir
+    bucket_name: mimir-rules
+    endpoint: minio:9000
+    access_key_id: mimir
     secret_access_key: supersecret
     insecure: true
 

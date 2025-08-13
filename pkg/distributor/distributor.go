@@ -43,6 +43,7 @@ import (
 	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/prometheus/prometheus/scrape"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -197,6 +198,11 @@ type Distributor struct {
 
 	// partitionsRing is the hash ring holding ingester partitions. It's used when ingest storage is enabled.
 	partitionsRing *ring.PartitionInstanceRing
+
+	// kafka client for mirror middleware
+	kafkaClient        *kgo.Client
+	mirrorTopic        string
+	allowedMetricNames map[string]struct{}
 
 	// For testing functionality that relies on timing without having to sleep in unit tests.
 	sleep func(time.Duration)
@@ -514,6 +520,32 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 		PushMetrics: newPushMetrics(reg),
 		now:         defaultNow,
 		sleep:       defaultSleep,
+	}
+
+	// TODO: these items should be configurable!
+	mirrorEnabled := true
+	brokers := []string{"kafka_1:9092", "kafka_2:9092", "kafka_3:9092"}
+	allowList := []string{"target_info", "traces_target_info"}
+	d.mirrorTopic = "o11y-metrics"
+
+	if mirrorEnabled {
+		d.allowedMetricNames = make(map[string]struct{}, 2)
+		for _, name := range allowList {
+			d.allowedMetricNames[name] = struct{}{}
+		}
+		// Initialize kafka client
+		kafkaClient, err := kgo.NewClient(
+			kgo.SeedBrokers(brokers...),
+			kgo.DefaultProduceTopic(d.mirrorTopic),
+			kgo.RecordPartitioner(kgo.RoundRobinPartitioner()),
+		//	kgo.ProducerBatchMaxBytes(1<<20), // 1MB batch size
+		)
+		if err != nil {
+			level.Error(d.log).Log("msg", "failed to initialize kafka client for mirror middleware!", "error", err)
+			return nil, err
+		}
+		level.Info(d.log).Log("msg", "successfully initialized kafka client for mirror middleware")
+		d.kafkaClient = kafkaClient
 	}
 
 	// Initialize expected rejected request labels
@@ -1001,6 +1033,7 @@ func (d *Distributor) wrapPushWithMiddlewares(next PushFunc) PushFunc {
 	middlewares = append(middlewares, d.prePushRelabelMiddleware)
 	middlewares = append(middlewares, d.prePushSortAndFilterMiddleware)
 	middlewares = append(middlewares, d.prePushValidationMiddleware)
+	middlewares = append(middlewares, d.pushMirrorMiddleware)
 	middlewares = append(middlewares, d.cfg.PushWrappers...)
 
 	for ix := len(middlewares) - 1; ix >= 0; ix-- {
@@ -1009,7 +1042,6 @@ func (d *Distributor) wrapPushWithMiddlewares(next PushFunc) PushFunc {
 
 	// The delay middleware must take into account total runtime of all other middlewares and the push func, hence why we wrap all others.
 	return d.outerMaybeDelayMiddleware(next)
-
 }
 
 func (d *Distributor) prePushHaDedupeMiddleware(next PushFunc) PushFunc {
@@ -1135,6 +1167,73 @@ func (d *Distributor) prePushRelabelMiddleware(next PushFunc) PushFunc {
 
 		return next(ctx, pushReq)
 	}
+}
+
+func (d *Distributor) pushMirrorMiddleware(next PushFunc) PushFunc {
+	return func(ctx context.Context, pushReq *Request) error {
+		// Mirror the write request in the background, so it doesn't block the push path
+		go d.mirrorWriteRequest(ctx, pushReq)
+
+		// Continue with the original push
+		return next(ctx, pushReq)
+	}
+}
+
+func (d *Distributor) mirrorWriteRequest(ctx context.Context, req *Request) {
+	orig := req.request
+	if orig == nil {
+		level.Info(d.log).Log("msg", "mirrorWriteRequest orig == nil")
+		return
+	}
+
+	// Filter TimeSeries by allowed metric names
+	var filtered []mimirpb.PreallocTimeseries
+
+	for _, ts := range orig.Timeseries {
+		for _, label := range ts.Labels {
+			if label.Name == "__name__" {
+				if _, ok := d.allowedMetricNames[label.Value]; ok {
+					filtered = append(filtered, ts)
+				}
+				break
+			}
+		}
+	}
+
+	if len(filtered) == 0 {
+		return
+	}
+
+	// Construct a new WriteRequest with filtered series
+	filteredReq := &mimirpb.WriteRequest{
+		Timeseries: filtered,
+	}
+
+	// Serialize the filtered request
+	reqSize := filteredReq.Size()
+	data := make([]byte, reqSize)
+	n, err := filteredReq.MarshalToSizedBuffer(data[:reqSize])
+	if err != nil {
+		level.Warn(d.log).Log("msg", "failed to serialize filtered WriteRequest", "err", err)
+		return
+	}
+	data = data[:n]
+
+	//	use tenantID as record key
+	//	tenantID, _ := tenant.TenantID(ctx)
+
+	record := &kgo.Record{
+		Key:   []byte("1"),
+		Value: data,
+		Topic: d.mirrorTopic,
+	}
+
+	// Enqueue record asynchronously
+	d.kafkaClient.Produce(ctx, record, func(_ *kgo.Record, err error) {
+		if err != nil {
+			level.Warn(d.log).Log("msg", "failed to produce mirrored record", "err", err)
+		}
+	})
 }
 
 // prePushSortAndFilterMiddleware is responsible for sorting labels and
@@ -2351,7 +2450,6 @@ func (d *Distributor) labelValuesCardinality(ctx context.Context, labelNames []m
 
 		return err
 	})
-
 	if err != nil {
 		return nil, err
 	}
@@ -2647,7 +2745,6 @@ func newActiveSeriesResponse(hashCollisionCount prometheus.Counter, maxSize int,
 var ErrResponseTooLarge = errors.New("response too large")
 
 func (r *activeSeriesResponse) add(series []*mimirpb.Metric, bucketCounts []uint64) error {
-
 	r.m.Lock()
 	defer r.m.Unlock()
 
@@ -3052,7 +3149,6 @@ func (d *Distributor) UserStats(ctx context.Context, countMethod cardinality.Cou
 
 			return zonedUserStatsResponse{zone: desc.Zone, resp: resp}, nil
 		}, func(zonedUserStatsResponse) {})
-
 		if err != nil {
 			return err
 		}
@@ -3063,7 +3159,6 @@ func (d *Distributor) UserStats(ctx context.Context, countMethod cardinality.Cou
 
 		return nil
 	})
-
 	if err != nil {
 		return nil, err
 	}

@@ -20,15 +20,15 @@ receivers:
                 scraped_by: otel-collector-remote-write
         - job_name: mimir-1
           static_configs:
-            - targets: ['mimir-1:8001']
+            - targets: ["mimir-1:8001"]
               labels:
-                container: 'mimir-1'
+                container: "mimir-1"
                 scraped_by: otel-collector-remote-write
         - job_name: mimir-2
           static_configs:
-            - targets: ['mimir-2:8002']
+            - targets: ["mimir-2:8002"]
               labels:
-                container: 'mimir-2'
+                container: "mimir-2"
                 scraped_by: otel-collector-remote-write
 
 processors:
